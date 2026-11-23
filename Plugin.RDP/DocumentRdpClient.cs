@@ -7,7 +7,9 @@ using Plugin.RDP.Properties;
 using Plugin.RDP.RDP;
 using SAL.Flatbed;
 using SAL.Windows;
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace Plugin.RDP
 {
@@ -20,10 +22,16 @@ namespace Plugin.RDP
 		private Boolean _isLoggedIn = false;
 		/// <summary>Remote size was changed by full screen mode and must be restored even if client area is unchanged</summary>
 		private Boolean _isResizeForced = false;
-		/// <summary>Resize mode captured on connect. Changes in plugin settings are applied only to new connections</summary>
+		/// <summary>Resize mode captured on connect and updated when plugin settings are changed</summary>
 		private RdpClient.SessionResizeMode _resizeMode = RdpClient.SessionResizeMode.Auto;
 		/// <summary>Remote session resize is delayed till user stops resizing the window</summary>
 		private readonly Timer _resizeTimer = new Timer() { Interval = 500, };
+		/// <summary>Settings that are applied only on connect were changed while the session is connected</summary>
+		private Boolean _isReconnectRequired = false;
+		/// <summary>The session is disconnected by user request to reconnect with the new settings</summary>
+		private Boolean _isReconnectPending = false;
+		/// <summary>Reconnect prompt is delayed till user stops changing the settings</summary>
+		private readonly Timer _reconnectPromptTimer = new Timer() { Interval = 1500, };
 		/// <summary>Fills Windows Security dialog when server policy requires to enter the password manually</summary>
 		private CredentialPromptAutoFill _credentialPromptAutoFill;
 
@@ -90,6 +98,7 @@ namespace Plugin.RDP
 		{
 			this.InitializeComponent();
 			this._resizeTimer.Tick += new EventHandler(this.ResizeTimer_Tick);
+			this._reconnectPromptTimer.Tick += new EventHandler(this.ReconnectPromptTimer_Tick);
 		}
 
 		protected override void OnCreateControl()
@@ -102,7 +111,7 @@ namespace Plugin.RDP
 				this.Window.Close();
 				return;
 			}
-			this.Window.Caption = $"{this.TreeRow.Name} - Terminal Client";
+			this.UpdateCaption();
 			this.Window.SetDockAreas(DockAreas.Document | DockAreas.Float);
 
 			this.Window.Shown += new EventHandler(this.Window_Shown);
@@ -112,6 +121,9 @@ namespace Plugin.RDP
 				this.ParentForm.ClientSizeChanged += this.ParentForm_ClientSizeChanged;
 
 			this.Plugin.Settings.XmlSettings.RdpClientStateChange += new EventHandler<RdpStateEventArgs>(this.XmlSettings_RdpClientConnected);
+			this.TreeRow.PropertyChanged += new PropertyChangedEventHandler(this.TreeRow_PropertyChanged);
+			this.RdpClientRow.PropertyChanged += new PropertyChangedEventHandler(this.RdpClientRow_PropertyChanged);
+			this.Plugin.Settings.PropertyChanged += new PropertyChangedEventHandler(this.PluginSettings_PropertyChanged);
 			base.OnCreateControl();
 			_isControlCreated = true;
 			this.SetConnectingState(false);
@@ -197,16 +209,159 @@ namespace Plugin.RDP
 			}
 		}
 
+		/// <summary>Client node is renamed</summary>
+		private void TreeRow_PropertyChanged(Object sender, PropertyChangedEventArgs e)
+		{
+			if(e.PropertyName == nameof(SettingsDataSet.TreeRow.Name))
+				this.UpdateCaption();
+		}
+
+		/// <summary>Client settings are changed in the editor. Apply them to the open session or ask to reconnect</summary>
+		private void RdpClientRow_PropertyChanged(Object sender, PropertyChangedEventArgs e)
+		{
+			switch(e.PropertyName)
+			{
+			case nameof(SettingsDataSet.RdpClientRow.IconIdI):
+				this.UpdateTabIcon();
+				break;
+			case nameof(SettingsDataSet.RdpClientRow.DesktopSizeI):
+				this.ApplyDesktopSize();
+				break;
+			default://All other settings are negotiated with the server only on connect
+				this.RequestReconnect();
+				break;
+			}
+		}
+
+		/// <summary>Plugin settings are changed. Apply them to the open session</summary>
+		private void PluginSettings_PropertyChanged(Object sender, PropertyChangedEventArgs e)
+		{
+			PluginSettings settings = this.Plugin.Settings;
+			switch(e.PropertyName)
+			{
+			case nameof(PluginSettings.ResizeMode):
+				this._resizeMode = settings.ResizeMode;
+				if(!this._isLoggedIn || this._rdpClient == null || !this.IsSessionResizable)
+					break;
+
+				if(this._resizeMode != RdpClient.SessionResizeMode.SmartSizing)
+					this.RdpClient.AdvancedSettings2.SmartSizing = false;
+				this._isResizeForced = true;
+				this.ScheduleResizeSession();
+				break;
+			case nameof(PluginSettings.AltTab):
+			case nameof(PluginSettings.AltShiftTab):
+			case nameof(PluginSettings.AltEsc):
+			case nameof(PluginSettings.AltSpace):
+			case nameof(PluginSettings.CtrlEsc):
+			case nameof(PluginSettings.CtrlAltDel):
+			case nameof(PluginSettings.FullScreen):
+				if(this._rdpClient == null || this.RdpClient.ConnectionStatus == RdpClient.ConnectionState.Disconnected)
+					break;
+
+				try
+				{
+					this.ApplyHotKeys(settings);
+				} catch(COMException exc)
+				{
+					this.Plugin.Trace.TraceEvent(TraceEventType.Verbose, 1, "Hot keys can't be changed in the open session {0}: {1}", this.RdpClientRow.Server, exc.Message);
+					this.RequestReconnect();
+				}
+				break;
+			}
+		}
+
+		/// <summary>Fit the open session to the changed desktop size settings</summary>
+		private void ApplyDesktopSize()
+		{
+			if(!this._isLoggedIn || this._rdpClient == null)
+				return;//Desktop size will be applied on connect
+
+			DesktopSizeParser desktopSize = this.RdpClientRow.DesktopSizeI;
+			Boolean isFullScreen = this.RdpClient.MsRdpClient.FullScreen;
+			if(desktopSize.FullScreen)
+			{
+				if(!isFullScreen)
+					this.RdpClient.GoFullScreen();//Session is fitted to the screen in OnEnterFullScreenMode
+			} else if(desktopSize.SameAsClient)
+			{
+				if(isFullScreen)
+					this.RdpClient.LeaveFullScreen();//Session is fitted to the client area in OnLeaveFullScreenMode
+				else
+				{
+					this.RdpClient.AdvancedSettings2.SmartSizing = false;
+					this._isResizeForced = true;
+					this.ScheduleResizeSession();
+				}
+			} else if(!desktopSize.Size.IsEmpty)
+			{
+				this._resizeTimer.Stop();
+				if(isFullScreen)
+					this.RdpClient.LeaveFullScreen();
+
+				Boolean allowReconnect = this.RdpClientRow.ConnectionTypeI != ConnectionType.VirtualMachineConsoleConnect;
+				RdpClient.ResizeMethod method = this.RdpClient.ResizeSession(desktopSize.Size, this._resizeMode, allowReconnect, true);
+				this._isResizeForced = false;
+				if(method == RdpClient.ResizeMethod.None || method == RdpClient.ResizeMethod.SmartSizing)
+					this.RequestReconnect();//Remote resolution is not changed
+				else
+					this.Plugin.Trace.TraceEvent(TraceEventType.Verbose, 1, "Session {0} resized to {1}x{2} using {3}", this.RdpClientRow.Server, desktopSize.Size.Width, desktopSize.Size.Height, method);
+				this.RdpClient.AdvancedSettings2.SmartSizing = true;//Remote desktop can be bigger than client area
+			}
+		}
+
+		/// <summary>Mark the session as using outdated settings and ask the user to reconnect after he stops changing the settings</summary>
+		private void RequestReconnect()
+		{
+			if(this._rdpClient == null || this.RdpClient.ConnectionStatus == RdpClient.ConnectionState.Disconnected)
+				return;//New settings will be applied on connect
+
+			if(!this._isReconnectRequired)
+			{
+				this._isReconnectRequired = true;
+				this.UpdateCaption();
+			}
+			this._reconnectPromptTimer.Stop();
+			this._reconnectPromptTimer.Start();
+		}
+
+		private void ReconnectPromptTimer_Tick(Object sender, EventArgs e)
+		{
+			this._reconnectPromptTimer.Stop();
+			if(!this._isReconnectRequired || this._rdpClient == null || this.RdpClient.ConnectionStatus == RdpClient.ConnectionState.Disconnected)
+				return;
+
+			String message = $"Settings of {this.TreeRow.Name} were changed. Some of them are applied only on connect.{Environment.NewLine}Reconnect now?";
+			if(MessageBox.Show(message, this.Window.Caption, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes
+				&& this.RdpClient.ConnectionStatus != RdpClient.ConnectionState.Disconnected)
+			{
+				this._isReconnectPending = true;
+				this.RdpClient.MsRdpClient.Disconnect();//User already confirmed, so RequestClose confirmation is not needed
+			}
+		}
+
+		/// <summary>Show the client name and whether the session must be reconnected to apply changed settings</summary>
+		private void UpdateCaption()
+			=> this.Window.Caption = this._isReconnectRequired
+				? $"{this.TreeRow.Name} (reconnect required)"
+				: this.TreeRow.Name;
+
 		private void Window_Shown(Object sender, EventArgs e)
 			=> this.Connect();
 
 		private void Window_Closed(Object sender, EventArgs e)
 		{
 			this.Plugin.Settings.XmlSettings.RdpClientStateChange -= new EventHandler<RdpStateEventArgs>(this.XmlSettings_RdpClientConnected);
+			this.TreeRow.PropertyChanged -= new PropertyChangedEventHandler(this.TreeRow_PropertyChanged);
+			this.RdpClientRow.PropertyChanged -= new PropertyChangedEventHandler(this.RdpClientRow_PropertyChanged);
+			this.Plugin.Settings.PropertyChanged -= new PropertyChangedEventHandler(this.PluginSettings_PropertyChanged);
 
 			this._isLoggedIn = false;
+			this._isReconnectPending = false;
 			this._resizeTimer.Stop();
 			this._resizeTimer.Dispose();
+			this._reconnectPromptTimer.Stop();
+			this._reconnectPromptTimer.Dispose();
 			this._credentialPromptAutoFill?.Dispose();
 			this._credentialPromptAutoFill = null;
 
@@ -291,21 +446,7 @@ namespace Plugin.RDP
 
 			advanced.EnableWindowsKey = 1;
 
-			//Hot keys (virtual-key code only, modifiers are fixed by the RDP control)
-			if(settings.AltTab != Keys.None)
-				advanced.HotKeyAltTab = (Int32)settings.AltTab;
-			if(settings.AltShiftTab != Keys.None)
-				advanced.HotKeyAltShiftTab = (Int32)settings.AltShiftTab;
-			if(settings.AltEsc != Keys.None)
-				advanced.HotKeyAltEsc = (Int32)settings.AltEsc;
-			if(settings.AltSpace != Keys.None)
-				advanced.HotKeyAltSpace = (Int32)settings.AltSpace;
-			if(settings.CtrlEsc != Keys.None)
-				advanced.HotKeyCtrlEsc = (Int32)settings.CtrlEsc;
-			if(settings.CtrlAltDel != Keys.None)
-				advanced.HotKeyCtrlAltDel = (Int32)settings.CtrlAltDel;
-			if(settings.FullScreen != Keys.None)
-				advanced.HotKeyFullScreen = (Int32)settings.FullScreen;
+			this.ApplyHotKeys(settings);
 
 			advanced.RedirectDrives = (this.RdpClientRow.RedirectI & RedirectFlags.Drives) == RedirectFlags.Drives;
 			advanced.RedirectPorts = (this.RdpClientRow.RedirectI & RedirectFlags.Ports) == RedirectFlags.Ports;
@@ -416,6 +557,26 @@ namespace Plugin.RDP
 			this.RdpClient.MsRdpClient.Connect();
 		}
 
+		/// <summary>Hot keys (virtual-key code only, modifiers are fixed by the RDP control)</summary>
+		private void ApplyHotKeys(PluginSettings settings)
+		{
+			IMsRdpClientAdvancedSettings advanced = this.RdpClient.AdvancedSettings2;
+			if(settings.AltTab != Keys.None)
+				advanced.HotKeyAltTab = (Int32)settings.AltTab;
+			if(settings.AltShiftTab != Keys.None)
+				advanced.HotKeyAltShiftTab = (Int32)settings.AltShiftTab;
+			if(settings.AltEsc != Keys.None)
+				advanced.HotKeyAltEsc = (Int32)settings.AltEsc;
+			if(settings.AltSpace != Keys.None)
+				advanced.HotKeyAltSpace = (Int32)settings.AltSpace;
+			if(settings.CtrlEsc != Keys.None)
+				advanced.HotKeyCtrlEsc = (Int32)settings.CtrlEsc;
+			if(settings.CtrlAltDel != Keys.None)
+				advanced.HotKeyCtrlAltDel = (Int32)settings.CtrlAltDel;
+			if(settings.FullScreen != Keys.None)
+				advanced.HotKeyFullScreen = (Int32)settings.FullScreen;
+		}
+
 		/// <summary>Starts waiting for the Windows Security dialog if the feature is enabled and the password is stored</summary>
 		private void StartCredentialPromptAutoFill()
 		{
@@ -431,8 +592,19 @@ namespace Plugin.RDP
 
 		private void RdpClient_OnConnected(Object sender, EventArgs e)
 		{
+			this.ClearReconnectRequired();//Session is connected with the current settings
 			this.SetConnectingState(true);
 			this.Plugin.Settings.XmlSettings.OnClientChangeState(this.Settings.TreeId.Value, RdpStateEventArgs.StateType.Connect);
+		}
+
+		private void ClearReconnectRequired()
+		{
+			this._reconnectPromptTimer.Stop();
+			if(this._isReconnectRequired)
+			{
+				this._isReconnectRequired = false;
+				this.UpdateCaption();
+			}
 		}
 
 		private void RdpClient_OnLoginComplete(Object sender, EventArgs e)
@@ -450,6 +622,7 @@ namespace Plugin.RDP
 			this._resizeTimer.Stop();
 			this._credentialPromptAutoFill?.Stop();
 			this.RdpClient.ResetResizeState();
+			this.ClearReconnectRequired();
 
 			this.SetConnectingState(false);
 			this.RdpClient.MsRdpClient.ConnectingText = "Disconnected";
@@ -461,7 +634,15 @@ namespace Plugin.RDP
 
 			this.Plugin.Settings.XmlSettings.OnClientChangeState(this.Settings.TreeId.Value, RdpStateEventArgs.StateType.Disconnect);
 
-			if(this.Plugin.Settings.CloseWindowAfterDisconnect)
+			if(this._isReconnectPending)
+			{//Disconnected to apply changed settings. Connect is delayed because it can't be called from the disconnect event
+				this._isReconnectPending = false;
+				base.BeginInvoke((MethodInvoker)delegate
+				{
+					if(!base.IsDisposed)
+						this.Connect();
+				});
+			} else if(this.Plugin.Settings.CloseWindowAfterDisconnect)
 			{
 				if(this.RdpClient.Version.Build <= 6001)//An error occurs when attempting to close a window immediately after a disconnect. (This issue doesn't occur in Win7.)
 					this._xpHack = new System.Threading.Timer(CloseWindowByTimer, this, 1000, System.Threading.Timeout.Infinite);
@@ -512,7 +693,14 @@ namespace Plugin.RDP
 		private void SetConnectingState(Boolean isConnected)
 		{
 			this.Settings.IsConnected = isConnected;
-			switch(this.TreeRow.RdpClientRow.IconIdI)
+			this.UpdateTabIcon();
+		}
+
+		/// <summary>Show the client icon in the connection state</summary>
+		private void UpdateTabIcon()
+		{
+			Boolean isConnected = this.Settings.IsConnected;
+			switch(this.RdpClientRow.IconIdI)
 			{
 			case 0:
 				if(isConnected)

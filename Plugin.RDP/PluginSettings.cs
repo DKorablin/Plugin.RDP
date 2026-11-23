@@ -87,7 +87,7 @@ namespace Plugin.RDP
 
 		[Category("Appearance")]
 		[DisplayName("Session resize mode")]
-		[Description(@"How the remote session is fitted into the window when the window is resized (applies to new connections with ""Same as client area"" desktop size):
+		[Description(@"How the remote session is fitted into the window when the window is resized (applies to connections with ""Same as client area"" desktop size, open sessions are updated immediately):
 Auto - Dynamic, then Reconnect, then SmartSizing
 Dynamic - change remote resolution without reconnect (Windows 8.1 / Server 2012 R2 and newer)
 Reconnect - reconnect with the new resolution
