@@ -29,7 +29,18 @@ namespace Plugin.RDP
 			public const Keys CtrlAltDelete = Keys.End;
 
 			public const Keys FullScreen = Keys.Cancel;//CTRL+ALT+BREAK sends VK_CANCEL
+
+			public const Boolean RemoteCommandClientEnabled = true;
+			public const Boolean RemoteCommandServerEnabled = false;
+			public const String RemoteCommandChannelName = "SALCMD";
+			public const String RemoteCommandShell = "powershell.exe";
+			public const String RemoteCommandShellArguments = "-NoLogo -NoProfile -NonInteractive";
+			public const Int32 RemoteCommandTimeout = 300;
+			public const Int32 RemoteCommandChannelRetryInterval = 5;
 		}
+
+		/// <summary>Static virtual channel name is limited to 7 ANSI characters</summary>
+		private const Int32 MaxChannelNameLength = 7;
 		private readonly PluginWindows _plugin;
 		private SettingsBll _xmlSettings;
 
@@ -52,6 +63,14 @@ namespace Plugin.RDP
 		private Keys _ctrlAltDelete = Defaults.CtrlAltDelete;
 
 		private Keys _fullScreen = Defaults.FullScreen;
+
+		private Boolean _remoteCommandClientEnabled = Defaults.RemoteCommandClientEnabled;
+		private Boolean _remoteCommandServerEnabled = Defaults.RemoteCommandServerEnabled;
+		private String _remoteCommandChannelName = Defaults.RemoteCommandChannelName;
+		private String _remoteCommandShell = Defaults.RemoteCommandShell;
+		private String _remoteCommandShellArguments = Defaults.RemoteCommandShellArguments;
+		private Int32 _remoteCommandTimeout = Defaults.RemoteCommandTimeout;
+		private Int32 _remoteCommandChannelRetryInterval = Defaults.RemoteCommandChannelRetryInterval;
 
 		/// <summary>RDP client settings</summary>
 		internal SettingsBll XmlSettings
@@ -229,6 +248,99 @@ Encrypted passwords can't be decrypted by another user or on another computer.")
 			set => this.SetField(ref this._fullScreen, value & Keys.KeyCode, nameof(this.FullScreen));
 		}
 		#endregion CTRL hot keys
+
+		#region Remote commands
+		[Category("Remote commands")]
+		[DisplayName("Client enabled")]
+		[Description(@"Open the remote command virtual channel in new session windows, so PowerShell commands can be sent to the remote session.
+Commands are executed only if this plugin is running in the remote session with ""Server enabled"" turned on.
+Applies to session windows opened after the change.")]
+		[DefaultValue(Defaults.RemoteCommandClientEnabled)]
+		public Boolean RemoteCommandClientEnabled
+		{
+			get => this._remoteCommandClientEnabled;
+			set => this.SetField(ref this._remoteCommandClientEnabled, value, nameof(this.RemoteCommandClientEnabled));
+		}
+
+		[Category("Remote commands")]
+		[DisplayName("Server enabled")]
+		[Description(@"Execute PowerShell commands received over the virtual channel when this plugin is running inside a remote desktop session.
+WARNING: any command sent by the RDP client connected to this session is executed with the rights of the session user.")]
+		[DefaultValue(Defaults.RemoteCommandServerEnabled)]
+		public Boolean RemoteCommandServerEnabled
+		{
+			get => this._remoteCommandServerEnabled;
+			set => this.SetField(ref this._remoteCommandServerEnabled, value, nameof(this.RemoteCommandServerEnabled));
+		}
+
+		[Category("Remote commands")]
+		[DisplayName("Channel name")]
+		[Description(@"Name of the static virtual channel (1-7 latin letters or digits). It must be the same on the local and on the remote computer.
+Client side change applies to session windows opened after the change.")]
+		[DefaultValue(Defaults.RemoteCommandChannelName)]
+		public String RemoteCommandChannelName
+		{
+			get => this._remoteCommandChannelName;
+			set
+			{
+				String name = String.IsNullOrEmpty(value) ? Defaults.RemoteCommandChannelName : value.Trim();
+				if(!IsValidChannelName(name))
+					throw new ArgumentException($"Channel name must contain 1-{MaxChannelNameLength} latin letters or digits", nameof(value));
+				this.SetField(ref this._remoteCommandChannelName, name, nameof(this.RemoteCommandChannelName));
+			}
+		}
+
+		[Category("Remote commands")]
+		[DisplayName("Shell")]
+		[Description("PowerShell executable on the remote computer that executes the received commands (powershell.exe or pwsh.exe)")]
+		[DefaultValue(Defaults.RemoteCommandShell)]
+		public String RemoteCommandShell
+		{
+			get => this._remoteCommandShell;
+			set => this.SetField(ref this._remoteCommandShell, String.IsNullOrEmpty(value) ? Defaults.RemoteCommandShell : value.Trim(), nameof(this.RemoteCommandShell));
+		}
+
+		[Category("Remote commands")]
+		[DisplayName("Shell arguments")]
+		[Description("Additional arguments for the PowerShell executable on the remote computer. The command itself is passed by the plugin")]
+		[DefaultValue(Defaults.RemoteCommandShellArguments)]
+		public String RemoteCommandShellArguments
+		{
+			get => this._remoteCommandShellArguments;
+			set => this.SetField(ref this._remoteCommandShellArguments, value ?? String.Empty, nameof(this.RemoteCommandShellArguments));
+		}
+
+		[Category("Remote commands")]
+		[DisplayName("Timeout (sec)")]
+		[Description("Maximum execution time of one command on the remote computer, in seconds. The process is stopped after this time. 0 - no limit")]
+		[DefaultValue(Defaults.RemoteCommandTimeout)]
+		public Int32 RemoteCommandTimeout
+		{
+			get => this._remoteCommandTimeout;
+			set => this.SetField(ref this._remoteCommandTimeout, Math.Max(0, value), nameof(this.RemoteCommandTimeout));
+		}
+
+		[Category("Remote commands")]
+		[DisplayName("Channel retry interval (sec)")]
+		[Description("How often the remote computer tries to open the virtual channel while no RDP client with the channel is connected, in seconds")]
+		[DefaultValue(Defaults.RemoteCommandChannelRetryInterval)]
+		public Int32 RemoteCommandChannelRetryInterval
+		{
+			get => this._remoteCommandChannelRetryInterval;
+			set => this.SetField(ref this._remoteCommandChannelRetryInterval, Math.Max(1, value), nameof(this.RemoteCommandChannelRetryInterval));
+		}
+
+		/// <summary>Static virtual channel name contains 1-7 ASCII letters or digits</summary>
+		private static Boolean IsValidChannelName(String name)
+		{
+			if(name.Length == 0 || name.Length > MaxChannelNameLength)
+				return false;
+			foreach(Char ch in name)
+				if(ch > 0x7F || !Char.IsLetterOrDigit(ch))
+					return false;
+			return true;
+		}
+		#endregion Remote commands
 
 		internal PluginSettings(PluginWindows plugin)
 			=> this._plugin = plugin;

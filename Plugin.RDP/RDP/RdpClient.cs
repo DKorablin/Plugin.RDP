@@ -944,6 +944,32 @@ namespace Plugin.RDP.RDP
 			}
 		}
 
+		public event AxMSTSCLib.IMsTscAxEvents_OnChannelReceivedDataEventHandler OnChannelReceivedData
+		{
+			add
+			{
+				if(this._rdpClient8 != null)
+					this._rdpClient8.OnChannelReceivedData += value;
+				else if(this._rdpClient7 != null)
+					this._rdpClient7.OnChannelReceivedData += value;
+				else if(this._rdpClient6 != null)
+					this._rdpClient6.OnChannelReceivedData += value;
+				else
+					this._rdpClient5.OnChannelReceivedData += value;
+			}
+			remove
+			{
+				if(this._rdpClient8 != null)
+					this._rdpClient8.OnChannelReceivedData -= value;
+				else if(this._rdpClient7 != null)
+					this._rdpClient7.OnChannelReceivedData -= value;
+				else if(this._rdpClient6 != null)
+					this._rdpClient6.OnChannelReceivedData -= value;
+				else
+					this._rdpClient5.OnChannelReceivedData -= value;
+			}
+		}
+
 		public event EventHandler OnRequestGoFullScreen
 		{
 			add

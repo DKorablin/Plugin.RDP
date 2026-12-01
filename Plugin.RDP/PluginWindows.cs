@@ -1,7 +1,11 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
 using Plugin.RDP.Bll;
+using Plugin.RDP.RemoteCommand;
 using SAL.Flatbed;
 using SAL.Windows;
 
@@ -12,6 +16,8 @@ namespace Plugin.RDP
 	{
 		private PluginSettings _settings;
 		private Dictionary<String, DockState> _documentTypes;
+		/// <summary>Executes commands received over the virtual channel when the plugin is running in a remote session</summary>
+		private RemoteCommandServer _remoteCommandServer;
 
 		internal ITraceSource Trace { get; }
 
@@ -59,8 +65,77 @@ namespace Plugin.RDP
 		public IWindow GetPluginControl(String typeName, Object args)
 			=> this.CreateWindow(typeName, false, args);
 
+		/// <summary>Executes the PowerShell script in the open session of the client with the specified name</summary>
+		/// <param name="clientName">Name of the client in the connection tree (case insensitive)</param>
+		/// <param name="script">PowerShell script to execute in the remote session</param>
+		/// <param name="cancellationToken">Stops waiting for the result and stops the remote process</param>
+		/// <exception cref="InvalidOperationException">Client is not connected, the name is ambiguous or the remote command server is not running in the session</exception>
+		/// <exception cref="RemoteCommandException">The command is not executed or is interrupted</exception>
+		public Task<RemoteCommandResult> ExecuteRemoteCommandAsync(String clientName, String script, CancellationToken cancellationToken = default)
+		{
+			if(String.IsNullOrEmpty(clientName))
+				throw new ArgumentNullException(nameof(clientName));
+			if(String.IsNullOrEmpty(script))
+				throw new ArgumentNullException(nameof(script));
+
+			DocumentRdpClient document = this.FindConnectedClient(clientName);
+			return document.ExecuteRemoteCommandAsync(script, cancellationToken);
+		}
+
+		/// <summary>Searches the open session window of the connected client by name</summary>
+		/// <exception cref="InvalidOperationException">Client is not connected or several connected clients have the same name</exception>
+		private DocumentRdpClient FindConnectedClient(String clientName)
+		{
+			DocumentRdpClient result = null;
+			foreach(IWindow wnd in this.HostWindows.Windows)
+			{
+				DocumentRdpClient document = wnd.Control as DocumentRdpClient;
+				if(document?.Settings.TreeId == null || !document.Settings.IsConnected)
+					continue;
+
+				SettingsDataSet.TreeRow row = this.Settings.XmlSettings.GetTreeNode(document.Settings.TreeId.Value);
+				if(row == null || !String.Equals(row.Name, clientName, StringComparison.OrdinalIgnoreCase))
+					continue;
+
+				if(result != null)
+					throw new InvalidOperationException($"Several connected clients have the name {clientName}");
+				result = document;
+			}
+
+			return result ?? throw new InvalidOperationException($"Client {clientName} is not connected");
+		}
+
+		/// <summary>Starts or stops the remote command server according to the settings</summary>
+		private void UpdateRemoteCommandServer()
+		{
+			this._remoteCommandServer?.Dispose();
+			this._remoteCommandServer = null;
+
+			if(this.Settings.RemoteCommandServerEnabled)
+			{//Started even in the console session: the channel is opened when the session is connected from an RDP client
+				this._remoteCommandServer = new RemoteCommandServer(this);
+				this._remoteCommandServer.Start();
+			}
+		}
+
+		private void Settings_PropertyChanged(Object sender, PropertyChangedEventArgs e)
+		{
+			switch(e.PropertyName)
+			{
+			case nameof(PluginSettings.RemoteCommandServerEnabled):
+			case nameof(PluginSettings.RemoteCommandChannelName):
+			case nameof(PluginSettings.RemoteCommandChannelRetryInterval):
+				if(this._remoteCommandServer != null || this.Settings.RemoteCommandServerEnabled)
+					this.UpdateRemoteCommandServer();
+				break;
+			}
+		}
+
 		Boolean IPlugin.OnConnection(ConnectMode mode)
 		{
+			this.Settings.PropertyChanged += this.Settings_PropertyChanged;
+			this.UpdateRemoteCommandServer();
+
 			IHostWindows host = this.HostWindows;
 			if(host == null)
 				this.Trace.TraceEvent(TraceEventType.Error, 10, "Plugin {0} requires {1}", this, typeof(IHostWindows));
@@ -83,6 +158,10 @@ namespace Plugin.RDP
 
 		Boolean IPlugin.OnDisconnection(DisconnectMode mode)
 		{
+			this.Settings.PropertyChanged -= this.Settings_PropertyChanged;
+			this._remoteCommandServer?.Dispose();
+			this._remoteCommandServer = null;
+
 			if(this.RdpClientMenu != null)
 				this.HostWindows.MainMenu.Items.Remove(this.RdpClientMenu);
 			return true;

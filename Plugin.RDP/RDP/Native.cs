@@ -176,6 +176,42 @@ namespace Plugin.RDP
 		[DllImport("wtsapi32.dll", EntryPoint = "WTSShutdownSystem",SetLastError = true)]
 		public static extern Boolean ShutdownSystem(IntPtr hServer, Int32 shutdownFlag);
 
+		/// <summary>Handle of the RD Session Host server on which the application is running</summary>
+		public static readonly IntPtr WTS_CURRENT_SERVER_HANDLE = IntPtr.Zero;
+		/// <summary>Session in which the application is running</summary>
+		public const Int32 WTS_CURRENT_SESSION = -1;
+
+		/// <summary>Opens a handle to the server end of a specified virtual channel</summary>
+		/// <param name="hServer">This parameter must be WTS_CURRENT_SERVER_HANDLE.</param>
+		/// <param name="sessionId">A Remote Desktop Services session identifier. To indicate the current session, specify WTS_CURRENT_SESSION.</param>
+		/// <param name="virtualName">Null-terminated string containing the virtual channel name. Must be 7 ANSI characters or fewer.</param>
+		/// <returns>A handle to the virtual channel or <see cref="IntPtr.Zero"/> on failure. The function fails if the client did not register the channel.</returns>
+		[DllImport("wtsapi32.dll", EntryPoint = "WTSVirtualChannelOpen", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
+		public static extern IntPtr VirtualChannelOpen(IntPtr hServer, Int32 sessionId, String virtualName);
+
+		/// <summary>Closes an open virtual channel handle</summary>
+		[DllImport("wtsapi32.dll", EntryPoint = "WTSVirtualChannelClose", SetLastError = true)]
+		public static extern Boolean VirtualChannelClose(IntPtr hChannelHandle);
+
+		/// <summary>Reads data from the server end of a virtual channel</summary>
+		/// <param name="hChannelHandle">Handle to a virtual channel opened by <see cref="VirtualChannelOpen"/>.</param>
+		/// <param name="timeOut">Specifies the time-out, in milliseconds. If zero, returns immediately if there is no data to read.</param>
+		/// <param name="buffer">Buffer that receives a chunk of data read from the server end of the virtual channel.</param>
+		/// <param name="bufferSize">Size, in bytes, of the buffer.</param>
+		/// <param name="bytesRead">Receives the number of bytes read. Zero if the time-out has elapsed.</param>
+		/// <returns>Nonzero on success, zero on failure (e.g. the client is disconnected).</returns>
+		[DllImport("wtsapi32.dll", EntryPoint = "WTSVirtualChannelRead", SetLastError = true)]
+		public static extern Boolean VirtualChannelRead(IntPtr hChannelHandle, Int32 timeOut, Byte[] buffer, Int32 bufferSize, out Int32 bytesRead);
+
+		/// <summary>Writes data to the server end of a virtual channel</summary>
+		/// <param name="hChannelHandle">Handle to a virtual channel opened by <see cref="VirtualChannelOpen"/>.</param>
+		/// <param name="buffer">Buffer containing the data to write to the virtual channel.</param>
+		/// <param name="length">Size, in bytes, of the data to write.</param>
+		/// <param name="bytesWritten">Receives the number of bytes written.</param>
+		/// <returns>Nonzero on success, zero on failure.</returns>
+		[DllImport("wtsapi32.dll", EntryPoint = "WTSVirtualChannelWrite", SetLastError = true)]
+		public static extern Boolean VirtualChannelWrite(IntPtr hChannelHandle, Byte[] buffer, Int32 length, out Int32 bytesWritten);
+
 		/// <summary>Prevents DPAPI from displaying any user interface</summary>
 		public const Int32 CRYPTPROTECT_UI_FORBIDDEN = 0x1;
 

@@ -93,6 +93,35 @@ The RDP control only lets you choose the key; the modifier is fixed (ALT or CTRL
 | CTRL+ALT+DEL | CTRL+ALT+END |
 | Toggle full screen | CTRL+ALT+BREAK |
 
+## Remote commands
+The plugin can run PowerShell commands inside a connected session and return their output. The commands travel over the RDP connection itself (a static virtual channel), so no extra ports, WinRM or firewall rules are needed.
+
+The same plugin is used on both ends:
+- **Local computer:** the session window opens the virtual channel (**Remote commands → Client enabled**, on by default).
+- **Remote computer:** install a SAL host with this plugin there, run it inside the user's session (for example from the Startup folder) and turn on **Remote commands → Server enabled**. The plugin then waits for an RDP client with the channel and runs each received command in a new `powershell.exe` process (or the executable set in **Shell**).
+
+The **Channel name** must be the same on both computers. Changes to the client settings apply to session windows opened after the change.
+
+There is no UI for it yet. Other code calls it through the public API:
+
+```csharp
+// PluginWindows: finds the connected client by its name in the connection tree
+RemoteCommandResult result = await plugin.ExecuteRemoteCommandAsync("Server01", "Get-Service | Where-Object Status -eq Running");
+Console.WriteLine(result.ExitCode);
+Console.WriteLine(result.Output);
+Console.WriteLine(result.Error);
+```
+
+- `ExecuteRemoteCommandAsync` throws `InvalidOperationException` in these cases:
+  - the client is not connected;
+  - several connected clients have the same name;
+  - the remote command server is not running in the session.
+- It throws `RemoteCommandException` when the command can't be started, times out, or the session disconnects while it is running.
+- Cancelling the token stops the remote process.
+- `exit N` sets `ExitCode`. Table or list output that PowerShell has not formatted yet is lost when `exit` runs, so pipe it through `Out-String` first, for example `Get-Process | Out-String; exit 3`.
+
+> **Security:** with **Server enabled** on, any command sent by the RDP client connected to that session runs with the rights of the session user. Turn it on only on computers where you trust the connecting client.
+
 ## Configuration
 
 ### Plugin settings
@@ -105,6 +134,13 @@ Open them from the host's plugin settings window.
 | Credentials | Auto fill password prompt | Off | Enter the stored password into the Windows Security dialog when the server requires it |
 | Credentials | Encrypt password | On | Store passwords encrypted with DPAPI for the current Windows user |
 | ALT hot keys / CTRL hot keys | — | See [Hot keys](#hot-keys) | Local keys that send special key combinations to the remote session |
+| Remote commands | Client enabled | On | Open the remote command virtual channel in new session windows |
+| Remote commands | Server enabled | Off | Run commands received over the channel when the plugin runs inside a remote session |
+| Remote commands | Channel name | `SALCMD` | Virtual channel name (1-7 latin letters or digits), the same on both computers |
+| Remote commands | Shell | `powershell.exe` | PowerShell executable on the remote computer (`pwsh.exe` for PowerShell 7) |
+| Remote commands | Shell arguments | `-NoLogo -NoProfile -NonInteractive` | Extra arguments for the shell; the command itself is added by the plugin |
+| Remote commands | Timeout (sec) | 300 | Maximum run time of one command on the remote computer; 0 means no limit |
+| Remote commands | Channel retry interval (sec) | 5 | How often the remote computer tries to open the channel while no client is connected |
 
 ### Storage
 The connection tree and client settings are saved by the host as an XML blob named `RdpClient.xml`, in the host's plugin settings storage. Passwords in this file are DPAPI-encrypted unless **Encrypt password** is off. If you copy the file to another user account or computer, re-enter the passwords there.
@@ -131,6 +167,7 @@ dotnet build Plugin.RDP.sln -c Release
 | `Plugin.RDP/PanelRdpClient.cs` | Connection tree panel with the settings editor |
 | `Plugin.RDP/DocumentRdpClient.cs` | Session window hosting the RDP control |
 | `Plugin.RDP/RDP/` | RDP ActiveX wrapper (client versions 5–8), resize logic, remote session (WTS) API, credential dialog auto fill |
+| `Plugin.RDP/RemoteCommand/` | Remote commands over the virtual channel: frame protocol, client (session window side), server and PowerShell executor (remote side) |
 | `Plugin.RDP/Bll/` | Settings storage (`SettingsBll`, `SettingsDataSet`), `.rdp` file reader/writer, DPAPI password protection |
 | `Plugin.RDP/UI/` | Client settings editor, remote sessions list, tree view and helper controls |
 

@@ -5,11 +5,13 @@ using MSTSCLib;
 using Plugin.RDP.Bll;
 using Plugin.RDP.Properties;
 using Plugin.RDP.RDP;
+using Plugin.RDP.RemoteCommand;
 using SAL.Flatbed;
 using SAL.Windows;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 
 namespace Plugin.RDP
 {
@@ -34,6 +36,8 @@ namespace Plugin.RDP
 		private readonly Timer _reconnectPromptTimer = new Timer() { Interval = 1500, };
 		/// <summary>Fills Windows Security dialog when server policy requires to enter the password manually</summary>
 		private CredentialPromptAutoFill _credentialPromptAutoFill;
+		/// <summary>Sends commands to the remote session over the virtual channel. Null if the channel is not registered</summary>
+		private RemoteCommandClient _remoteCommandClient;
 
 		Object IPluginSettings.Settings => this.Settings;
 
@@ -83,6 +87,7 @@ namespace Plugin.RDP
 
 					this._rdpClient.AdvancedSettings2.ContainerHandledFullScreen = 0;//The client automatically opens in full screen.
 					this._rdpClient.AdvancedSettings2.SmartSizing = false;
+					this.CreateRemoteCommandChannel();
 
 					this._rdpClient.Control.Size = this.Size;
 					this._rdpClient.Control.Show();
@@ -90,6 +95,10 @@ namespace Plugin.RDP
 				return this._rdpClient;
 			}
 		}
+
+		/// <summary>Remote command server is running in the connected session</summary>
+		public Boolean IsRemoteCommandAvailable
+			=> this._remoteCommandClient?.IsServerReady == true;
 
 		private PluginWindows Plugin => (PluginWindows)this.Window.Plugin.Instance;
 		private IWindow Window => (IWindow)base.Parent;
@@ -128,6 +137,43 @@ namespace Plugin.RDP
 			_isControlCreated = true;
 			this.SetConnectingState(false);
 		}
+
+		/// <summary>Executes the PowerShell script in the remote session and returns its output</summary>
+		/// <exception cref="InvalidOperationException">The channel is not registered for this session window or the remote command server is not running in the session</exception>
+		/// <exception cref="RemoteCommandException">The command is not executed or is interrupted</exception>
+		public Task<RemoteCommandResult> ExecuteRemoteCommandAsync(String script, System.Threading.CancellationToken cancellationToken = default)
+		{
+			if(String.IsNullOrEmpty(script))
+				throw new ArgumentNullException(nameof(script));
+			if(this._remoteCommandClient == null)
+				throw new InvalidOperationException($"Remote command channel is not registered for {this.TreeRow.Name}. Turn on \"Remote commands → Client enabled\" and reopen the session window");
+
+			return this._remoteCommandClient.ExecuteAsync(script, cancellationToken);
+		}
+
+		/// <summary>Registers the remote command virtual channel. Channels can be registered only once and only before connection</summary>
+		private void CreateRemoteCommandChannel()
+		{
+			PluginSettings settings = this.Plugin.Settings;
+			if(!settings.RemoteCommandClientEnabled)
+				return;
+
+			String channelName = settings.RemoteCommandChannelName;
+			try
+			{
+				this._rdpClient.MsRdpClient.CreateVirtualChannels(channelName);
+			} catch(COMException exc)
+			{
+				this.Plugin.Trace.TraceEvent(TraceEventType.Warning, 1, "Remote command channel {0} can't be registered: {1}", channelName, exc.Message);
+				return;
+			}
+
+			this._remoteCommandClient = new RemoteCommandClient(this, this._rdpClient, channelName, this.Plugin.Trace);
+			this._rdpClient.OnChannelReceivedData += new AxMSTSCLib.IMsTscAxEvents_OnChannelReceivedDataEventHandler(this.RdpClient_OnChannelReceivedData);
+		}
+
+		private void RdpClient_OnChannelReceivedData(Object sender, AxMSTSCLib.IMsTscAxEvents_OnChannelReceivedDataEvent e)
+			=> this._remoteCommandClient?.OnDataReceived(e.chanName, e.data);
 
 		private void ParentForm_ClientSizeChanged(Object sender, EventArgs e)
 		{
@@ -371,6 +417,11 @@ namespace Plugin.RDP
 			this.RdpClient.OnRequestLeaveFullScreen -= new EventHandler(this.RdpClient_OnRequestLeaveFullScreen);
 			this.RdpClient.OnEnterFullScreenMode -= new EventHandler(this.RdpClient_OnEnterFullScreenMode);
 			this.RdpClient.OnLeaveFullScreenMode -= new EventHandler(this.RdpClient_OnLeaveFullScreenMode);
+			if(this._remoteCommandClient != null)
+			{
+				this.RdpClient.OnChannelReceivedData -= new AxMSTSCLib.IMsTscAxEvents_OnChannelReceivedDataEventHandler(this.RdpClient_OnChannelReceivedData);
+				this._remoteCommandClient.OnDisconnected();
+			}
 
 			if(this.RdpClient.ConnectionStatus == RdpClient.ConnectionState.Connected)
 			{
@@ -621,6 +672,7 @@ namespace Plugin.RDP
 			this._isResizeForced = false;
 			this._resizeTimer.Stop();
 			this._credentialPromptAutoFill?.Stop();
+			this._remoteCommandClient?.OnDisconnected();
 			this.RdpClient.ResetResizeState();
 			this.ClearReconnectRequired();
 
